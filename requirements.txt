@@ -1,0 +1,8 @@
+sounddevice>=0.4.6
+numpy>=1.24
+scipy>=1.11
+soundfile>=0.12
+google-cloud-speech>=2.21
+python-dotenv>=1.0
+pynput>=1.7
+PyGObject>=3.42
