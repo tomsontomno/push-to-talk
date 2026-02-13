@@ -1,0 +1,31 @@
+# PushToTalk systemd user service
+#
+# Install:
+#   1. Edit ExecStart and WorkingDirectory to match your installation path
+#   2. Copy to ~/.config/systemd/user/pushtotalk.service
+#   3. systemctl --user daemon-reload
+#   4. systemctl --user enable --now pushtotalk
+
+[Unit]
+Description=PushToTalk voice-to-clipboard service
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/PushToTalk/.venv/bin/python %h/PushToTalk/run.py
+WorkingDirectory=%h/PushToTalk
+Restart=on-failure
+RestartSec=5
+
+# Import the user's graphical session environment
+PassEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR XDG_SESSION_TYPE DBUS_SESSION_BUS_ADDRESS
+
+# Force GTK to use X11 (XWayland) for reliable window management.
+# Overlay features like always-on-top, skip-taskbar, and transparency
+# require X11 window hints. The evdev hotkey and audio capture work
+# regardless of display server.
+Environment=GDK_BACKEND=x11
+
+[Install]
+WantedBy=graphical-session.target
