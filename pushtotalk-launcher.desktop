@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=PushToTalk
+Comment=PushToTalk starten
+Exec=bash -c 'systemctl --user stop pushtotalk.service 2>/dev/null; sleep 0.5; exec /home/sirsudo/PycharmProjects/PushToTalk/.venv/bin/python /home/sirsudo/PycharmProjects/PushToTalk/run.py'
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;Audio;
+Keywords=push;to;talk;voice;transcribe;
+StartupNotify=false

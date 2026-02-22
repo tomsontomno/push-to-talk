@@ -8,7 +8,7 @@ State machine supports concurrent recording + transcription:
 Hotkey behavior:
   IDLE → start recording
   RECORDING → stop recording, start transcription
-  TRANSCRIBING (no recording) → start new recording (stacked overlays)
+  TRANSCRIBING (no recording) → start new recording
   TRANSCRIBING + RECORDING → stop recording, queue second transcription
 """
 
@@ -25,12 +25,11 @@ gi.require_version("Gtk", "3.0")
 
 from gi.repository import GLib, Gtk  # noqa: E402
 
-from .audio_processor import cleanup_chunks, process_audio
+from .audio_processor import cleanup_chunks, cleanup_orphaned_chunks, process_audio
 from .clipboard import copy_to_clipboard
 from .config import get_config
 from .hotkey import HotkeyListener
-from .overlay import Overlay
-from .prefs import get_pref, load_prefs
+from .prefs import load_prefs
 from .recorder import Recorder
 from .retry_manager import RetryManager
 from .settings_window import SettingsWindow
@@ -62,7 +61,6 @@ class App:
         self._duration_timer: Optional[int] = None
 
         # Components
-        self._overlay: Optional[Overlay] = None
         self._recorder: Optional[Recorder] = None
         self._tray: Optional[TrayIcon] = None
         self._settings: Optional[SettingsWindow] = None
@@ -72,6 +70,10 @@ class App:
     def initialize(self) -> None:
         """Initialize all components. Must be called from GTK main thread."""
         logger.info("Initializing PushToTalk application...")
+
+        # Clean up any chunk dirs left behind by a previous crash
+        recordings_dir = Path.home() / ".pushtotalk" / "recordings"
+        cleanup_orphaned_chunks(recordings_dir)
 
         config = get_config()
         errors = config.validate()
@@ -83,11 +85,6 @@ class App:
             )
 
         # Create components
-        logger.debug("Creating overlay...")
-        self._overlay = Overlay()
-        self._overlay.initialize()
-        logger.debug("Overlay created OK")
-
         logger.debug("Creating recorder...")
         self._recorder = Recorder(on_duration_update=self._on_duration_update)
         logger.debug("Recorder created OK")
@@ -98,14 +95,12 @@ class App:
 
         logger.debug("Creating settings window...")
         self._settings = SettingsWindow()
-        self._settings.set_on_position_changed(self._on_overlay_position_changed)
         logger.debug("Settings window created OK")
 
         logger.debug("Creating tray icon...")
         self._tray = TrayIcon(
             on_settings_click=self._on_settings_click,
             on_quit_click=self._on_quit_click,
-            on_overlay_toggle=self._on_overlay_toggle,
         )
         tray_ok = self._tray.initialize()
         if not tray_ok:
@@ -162,8 +157,6 @@ class App:
                 self._is_recording = True
 
             # Update UI
-            if self._tray.show_overlay:
-                self._overlay.show_recording(0.0)
             self._tray.set_recording("00:00")
 
             # Start duration update timer
@@ -173,7 +166,6 @@ class App:
 
         except Exception as e:
             logger.error(f"Failed to start recording: {e}")
-            self._overlay.show_error(f"Failed to start: {e}")
 
     def _stop_recording(self) -> None:
         """Stop recording and start transcription."""
@@ -199,10 +191,7 @@ class App:
                 self._is_recording = False
                 self._transcription_active = True
 
-            # Show processing — newest event replaces overlay
-            if self._tray.show_overlay:
-                self._overlay.show_processing()
-
+            # Show processing state
             self._tray.set_processing()
 
             # Process in background
@@ -218,7 +207,6 @@ class App:
 
         except Exception as e:
             logger.error(f"Failed to stop recording: {e}")
-            self._overlay.show_error(f"Stop failed: {e}")
             with self._lock:
                 self._is_recording = False
             self._tray.set_idle()
@@ -229,6 +217,7 @@ class App:
         """
         Background thread: process audio, call API with retries, copy to clipboard.
         """
+        chunk_paths = []
         try:
             # 1. Process audio (speed up + chunk)
             logger.info(f"Processing audio: {wav_path}")
@@ -285,9 +274,6 @@ class App:
                     "Transcribed but clipboard copy failed", wav_path,
                 )
 
-            # 4. Cleanup chunks
-            cleanup_chunks(wav_path)
-
         except Exception as e:
             logger.error(f"Transcription pipeline error: {e}", exc_info=True)
             if self._retry_manager:
@@ -296,6 +282,9 @@ class App:
                 self._on_transcription_done, None,
                 f"Error: {str(e)[:100]}", wav_path,
             )
+        finally:
+            # Always clean up chunks, even on failure
+            cleanup_chunks(wav_path)
 
     def _on_transcription_done(
         self, text: Optional[str], error: Optional[str],
@@ -307,15 +296,11 @@ class App:
             still_recording = self._is_recording
 
         if text and not error:
-            # Success — newest event replaces overlay
+            # Success — show word count for 3s, then auto-reset to green
             word_count = len(text.split())
-            msg = f"Copied to clipboard! ({word_count} words)"
-
-            if self._tray.show_overlay:
-                self._overlay.show_success(msg)
 
             if not still_recording:
-                self._tray.set_idle()
+                self._tray.set_success(word_count)
 
             self._settings.update_status(
                 f'<span foreground="#5ac47d">Ready  ·  '
@@ -328,19 +313,14 @@ class App:
 
         elif text and error:
             # Partial success (transcribe ok, clipboard failed)
-            if self._tray.show_overlay:
-                self._overlay.show_error(error)
-
+            word_count = len(text.split())
             if not still_recording:
-                self._tray.set_idle()
+                self._tray.set_success(word_count)
 
         else:
-            # Failure
-            if self._tray.show_overlay:
-                self._overlay.show_error(error or "Failed")
-
+            # Failure — show red "0" for 3s, then auto-reset to green
             if not still_recording:
-                self._tray.set_idle()
+                self._tray.set_error()
 
             self._settings.update_status(
                 f'<span foreground="#e05555">{error}</span>'
@@ -371,27 +351,20 @@ class App:
         seconds = int(elapsed) % 60
         duration_str = f"{minutes:02d}:{seconds:02d}"
 
-        # Direct calls — no GLib.idle_add, immediate rendering
-        if self._tray.show_overlay:
-            self._overlay.direct_show_recording(elapsed)
+        # Log every tick for diagnostics (will help trace freezes)
+        logger.debug(
+            f"Timer tick: elapsed={elapsed:.1f}s, display={duration_str}"
+        )
 
-        # Tray uses D-Bus (AppIndicator) — always works, idle_add is fine
+        # Tray uses D-Bus (AppIndicator) -- always works
         self._tray.set_recording(duration_str)
 
-        # Direct call — bypasses idle_add starvation
+        # Direct call -- bypasses idle_add starvation
         self._settings.direct_update_status(
             f'<span foreground="#e05555">Recording  ·  {duration_str}</span>'
         )
 
         return True  # Keep timer running
-
-    # ──── Overlay toggle ────
-
-    def _on_overlay_toggle(self, enabled: bool) -> None:
-        """Called when user toggles 'Show Overlay' in tray menu."""
-        if not enabled:
-            self._overlay.hide()
-        logger.info(f"Overlay toggled: {'on' if enabled else 'off'}")
 
     # ──── Retry ────
 
@@ -399,29 +372,21 @@ class App:
         """Retry a failed transcription from the settings window."""
         path = Path(wav_path)
         if not path.exists():
-            self._overlay.show_error("Recording file no longer exists")
+            logger.error("Recording file no longer exists")
             return
 
         with self._lock:
             self._transcription_active = True
 
-        self._overlay.show_processing()
         self._tray.set_processing()
 
         thread = threading.Thread(
             target=self._process_and_transcribe,
-            args=(path, False),
+            args=(path,),
             daemon=True,
             name="retry-transcribe",
         )
         thread.start()
-
-    # ──── Overlay position ────
-
-    def _on_overlay_position_changed(self, x: int, y: int) -> None:
-        """Called from settings window when user picks a new overlay position."""
-        self._overlay.set_position(x, y)
-        logger.info(f"Overlay position set to ({x}, {y})")
 
     # ──── Menu callbacks ────
 
@@ -452,8 +417,6 @@ class App:
         if self._duration_timer is not None:
             GLib.source_remove(self._duration_timer)
 
-        if self._overlay:
-            self._overlay.destroy()
         if self._settings:
             self._settings.destroy()
         if self._tray:

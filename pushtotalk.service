@@ -13,8 +13,8 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/PushToTalk/.venv/bin/python %h/PushToTalk/run.py
-WorkingDirectory=%h/PushToTalk
+ExecStart=%h/PycharmProjects/PushToTalk/.venv/bin/python %h/PycharmProjects/PushToTalk/run.py
+WorkingDirectory=%h/PycharmProjects/PushToTalk
 Restart=on-failure
 RestartSec=5
 

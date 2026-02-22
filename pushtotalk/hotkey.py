@@ -9,6 +9,7 @@ Requires the user to be in the 'input' group:
 """
 
 import logging
+import subprocess
 import threading
 from pathlib import Path
 from typing import Callable, Optional, Set
@@ -28,7 +29,7 @@ _MODIFIER_KEYS = {
     ecodes.KEY_LEFTMETA, ecodes.KEY_RIGHTMETA,
 }
 
-# Parse hotkey string like "<ctrl>+<shift>+z" into evdev key codes
+# Parse hotkey string like "<ctrl>+<shift>+<" into evdev key codes
 _HOTKEY_MAP = {
     "ctrl": {ecodes.KEY_LEFTCTRL, ecodes.KEY_RIGHTCTRL},
     "shift": {ecodes.KEY_LEFTSHIFT, ecodes.KEY_RIGHTSHIFT},
@@ -37,37 +38,167 @@ _HOTKEY_MAP = {
     "meta": {ecodes.KEY_LEFTMETA, ecodes.KEY_RIGHTMETA},
 }
 
+# Alias map for special keys that don't follow the KEY_{NAME} pattern
+_KEY_ALIAS_MAP = {
+    "<": ecodes.KEY_102ND,
+    ">": ecodes.KEY_102ND,
+    "less": ecodes.KEY_102ND,
+    "greater": ecodes.KEY_102ND,
+    "102nd": ecodes.KEY_102ND,
+}
 
-def _parse_hotkey(hotkey_str: str) -> tuple[list[set[int]], int]:
+# Hotkey presets per layout family
+_HOTKEY_GERMAN = "<ctrl>+<shift>+<"   # ISO key (KEY_102ND)
+_HOTKEY_ENGLISH = "<ctrl>+<shift>+z"  # Z key
+
+# Both trigger keys for auto mode
+_AUTO_TRIGGER_KEYS = {ecodes.KEY_102ND, ecodes.KEY_Z}
+
+# Layouts that use the ISO < key
+_ISO_LAYOUTS = {"de", "at", "ch"}
+
+
+def _detect_keyboard_layout() -> str:
     """
-    Parse hotkey string like "<ctrl>+<shift>+z" into:
+    Detect the physical keyboard layout.
+
+    Since evdev reads raw scancodes, we need the *physical* layout,
+    not the currently active software layout. Priority:
+    1. GNOME gsettings (first layout = physical keyboard)
+    2. localectl X11 Layout
+    3. setxkbmap -query (unreliable on Wayland/Xwayland)
+    """
+    # 1. GNOME gsettings — most reliable on GNOME/Wayland
+    #    First entry in input-sources = primary/physical layout
+    try:
+        result = subprocess.run(
+            ["gsettings", "get", "org.gnome.desktop.input-sources", "sources"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            # Output like: [('xkb', 'de'), ('xkb', 'us')]
+            import re
+            matches = re.findall(r"'xkb',\s*'(\w+)'", result.stdout)
+            if matches:
+                layout = matches[0].lower()
+                logger.info(f"gsettings primary layout: {layout}")
+                return layout
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+    # 2. localectl X11 Layout
+    try:
+        result = subprocess.run(
+            ["localectl", "status"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                if "X11 Layout" in line:
+                    layout = line.split(":", 1)[1].strip().split(",")[0]
+                    logger.info(f"localectl X11 layout: {layout}")
+                    return layout.lower()
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+    # 3. setxkbmap — fallback, unreliable on Wayland
+    try:
+        result = subprocess.run(
+            ["setxkbmap", "-query"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                if line.strip().startswith("layout:"):
+                    layout = line.split(":", 1)[1].strip().split(",")[0]
+                    logger.info(f"setxkbmap layout: {layout}")
+                    return layout.lower()
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+    logger.warning("Could not detect keyboard layout, defaulting to 'us'")
+    return "us"
+
+
+def _resolve_hotkey(hotkey_str: str) -> tuple[list[set[int]], set[int], str]:
+    """
+    Resolve hotkey config into (modifiers, trigger_keys, display_string).
+
+    For 'auto': registers BOTH KEY_102ND (German <) and KEY_Z (English Z)
+    so either physical keyboard works without switching.
+
+    For explicit hotkey strings: parses normally.
+    """
+    if hotkey_str.strip().lower() != "auto":
+        modifiers, trigger_keys = _parse_hotkey(hotkey_str)
+        return modifiers, trigger_keys, hotkey_str
+
+    # Auto mode: use Ctrl+Shift as modifiers, both < and Z as triggers
+    modifiers = [
+        _HOTKEY_MAP["ctrl"],   # {KEY_LEFTCTRL, KEY_RIGHTCTRL}
+        _HOTKEY_MAP["shift"],  # {KEY_LEFTSHIFT, KEY_RIGHTSHIFT}
+    ]
+    trigger_keys = _AUTO_TRIGGER_KEYS.copy()
+    display = "<ctrl>+<shift>+z / <"
+    logger.info(
+        f"Auto mode → listening for both triggers: "
+        f"{', '.join(ecodes.KEY[k] for k in trigger_keys)}"
+    )
+    return modifiers, trigger_keys, display
+
+
+def _parse_hotkey(hotkey_str: str) -> tuple[list[set[int]], set[int]]:
+    """
+    Parse hotkey string like "<ctrl>+<shift>+<" into:
     - list of modifier key sets (any key in the set satisfies the modifier)
-    - the trigger key code
+    - set of trigger key codes (any one of them fires the hotkey)
 
-    Returns (modifier_sets, trigger_key)
+    Returns (modifier_sets, trigger_keys)
     """
-    parts = hotkey_str.lower().replace("<", "").replace(">", "").split("+")
-    parts = [p.strip() for p in parts if p.strip()]
+    # Split on '+' but preserve angle-bracket tokens as-is
+    # e.g. "<ctrl>+<shift>+<" -> ["<ctrl>", "<shift>", "<"]
+    raw_parts = hotkey_str.split("+")
+    parts = []
+    for raw in raw_parts:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        # Check if this is a modifier in angle brackets like <ctrl>
+        inner = stripped.lower().strip("<>")
+        if inner and inner in _HOTKEY_MAP:
+            parts.append(("modifier", inner))
+        elif stripped in ("<", ">"):
+            # Literal < or > character — the ISO key
+            parts.append(("trigger", stripped))
+        else:
+            # Regular key name, strip any remaining angle brackets
+            clean = stripped.lower().strip("<>")
+            if clean:
+                parts.append(("trigger", clean))
 
     modifiers = []
-    trigger_key = None
+    trigger_keys: set[int] = set()
 
-    for part in parts:
-        if part in _HOTKEY_MAP:
+    for kind, part in parts:
+        if kind == "modifier":
             modifiers.append(_HOTKEY_MAP[part])
         else:
-            # Regular key — look up evdev keycode
-            key_name = f"KEY_{part.upper()}"
-            code = getattr(ecodes, key_name, None)
-            if code is not None:
-                trigger_key = code
+            # Check alias map first (for special keys like <, >, 102nd)
+            if part in _KEY_ALIAS_MAP:
+                trigger_keys.add(_KEY_ALIAS_MAP[part])
             else:
-                logger.warning(f"Unknown key: {part}")
+                # Regular key — look up evdev keycode
+                key_name = f"KEY_{part.upper()}"
+                code = getattr(ecodes, key_name, None)
+                if code is not None:
+                    trigger_keys.add(code)
+                else:
+                    logger.warning(f"Unknown key: {part}")
 
-    if trigger_key is None:
+    if not trigger_keys:
         raise ValueError(f"No trigger key found in hotkey: {hotkey_str}")
 
-    return modifiers, trigger_key
+    return modifiers, trigger_keys
 
 
 def _find_keyboards() -> list[InputDevice]:
@@ -107,17 +238,22 @@ class HotkeyListener:
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._pressed_keys: Set[int] = set()
+        self._modifiers: list[set[int]] = []
+        self._trigger_keys: Set[int] = set()
 
     def start(self) -> None:
         """Start listening for the hotkey in a background thread."""
         config = get_config()
-        hotkey_str = config.hotkey
 
         try:
-            self._modifiers, self._trigger_key = _parse_hotkey(hotkey_str)
+            self._modifiers, self._trigger_keys, display = _resolve_hotkey(
+                config.hotkey
+            )
+            # Store resolved display string so the UI can show it
+            config.hotkey = display
             logger.info(
-                f"Registering global hotkey: {hotkey_str} "
-                f"(trigger={ecodes.KEY[self._trigger_key]}, "
+                f"Registering global hotkey: {display} "
+                f"(triggers={[ecodes.KEY[k] for k in self._trigger_keys]}, "
                 f"{len(self._modifiers)} modifiers)"
             )
         except ValueError as e:
@@ -189,10 +325,10 @@ class HotkeyListener:
         if event.value == 1:  # Key press
             self._pressed_keys.add(key_code)
 
-            # Check if hotkey combo is active
-            if key_code == self._trigger_key:
+            # Check if hotkey combo is active (any trigger key works)
+            if key_code in self._trigger_keys:
                 if self._check_modifiers():
-                    logger.info("Hotkey triggered!")
+                    logger.info(f"Hotkey triggered! (key={ecodes.KEY[key_code]})")
                     self._on_trigger()
 
         elif event.value == 0:  # Key release

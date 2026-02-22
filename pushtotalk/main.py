@@ -7,10 +7,17 @@ and starts the GTK main loop.
 """
 
 import logging
+import os
 import signal
 import sys
 import traceback
 from pathlib import Path
+
+# Force X11 (XWayland) backend for reliable overlay window management.
+# Wayland compositors don't reliably support always-on-top, skip-taskbar,
+# and NOTIFICATION type hints that the overlay requires.
+# Must be set before GTK is imported.
+os.environ.setdefault("GDK_BACKEND", "x11")
 
 import gi
 

@@ -245,7 +245,28 @@ class SettingsWindow:
                    b"font-family: 'JetBrains Mono', 'Ubuntu Mono', monospace; }")
 
         info_grid.attach(self._section_label("HOTKEY"), 0, 0, 1, 1)
-        hotkey_display = config.hotkey.replace("<", "").replace(">", " + ").title()
+        # Build display: split on '+', strip angle brackets from modifiers,
+        # but keep literal '<' / '>' as-is for the ISO key.
+        # Handle auto-mode display like "<ctrl>+<shift>+z / <"
+        _hk_raw = config.hotkey
+        # Split off alternate trigger after " / " if present
+        _hk_main, *_hk_alts = _hk_raw.split(" / ")
+        _hk_parts = []
+        for _p in _hk_main.split("+"):
+            _p = _p.strip()
+            if not _p:
+                continue
+            _inner = _p.strip("<>")
+            if _inner and _inner.lower() in ("ctrl", "shift", "alt", "super", "meta"):
+                _hk_parts.append(_inner.title())
+            else:
+                _hk_parts.append(_p.upper() if len(_p) == 1 and _p.isalpha() else _p)
+        # Append alternate keys
+        for alt in _hk_alts:
+            alt = alt.strip()
+            if alt:
+                _hk_parts[-1] += f" / {alt}"
+        hotkey_display = " + ".join(_hk_parts)
         hotkey_val = self._styled_label(hotkey_display, val_css)
         hotkey_val.set_halign(Gtk.Align.START)
         info_grid.attach(hotkey_val, 1, 0, 1, 1)

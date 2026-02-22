@@ -27,7 +27,7 @@ class Config:
     # Optional with defaults
     region: str = "eu"
     speed: float = 2.0
-    hotkey: str = "<ctrl>+<shift>+z"
+    hotkey: str = "auto"
     language_codes: List[str] = field(default_factory=lambda: ["auto"])
     recordings_dir: Path = Path.home() / ".pushtotalk" / "recordings"
 
@@ -40,7 +40,7 @@ class Config:
     chunk_max_seconds: float = 55.0  # max chunk length for sync API
     api_timeout: int = 60  # seconds per API call
     api_retries: int = 3  # retries per chunk
-    max_concurrent_chunks: int = 4  # parallel API calls
+    max_concurrent_chunks: int = 50  # parallel API calls
 
     def validate(self) -> List[str]:
         """Validate config and return list of errors."""

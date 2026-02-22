@@ -2,8 +2,7 @@
 System tray icon using AppIndicator3.
 
 Shows recording state via icon color and provides right-click menu
-for settings, overlay toggle, and quit.
-When overlay is disabled, recording duration is shown as a tray label.
+for settings and quit.
 """
 
 import logging
@@ -26,7 +25,7 @@ except (ValueError, ImportError):
 
 from gi.repository import GLib, Gtk  # noqa: E402
 
-from .prefs import get_pref, set_pref
+from .prefs import get_pref
 
 logger = logging.getLogger(__name__)
 
@@ -69,19 +68,13 @@ class TrayIcon:
         self,
         on_settings_click: Optional[Callable[[], None]] = None,
         on_quit_click: Optional[Callable[[], None]] = None,
-        on_overlay_toggle: Optional[Callable[[bool], None]] = None,
     ):
         self._on_settings_click = on_settings_click
         self._on_quit_click = on_quit_click
-        self._on_overlay_toggle = on_overlay_toggle
         self._indicator = None
         self._status_item: Optional[Gtk.MenuItem] = None
-        self._overlay_toggle: Optional[Gtk.CheckMenuItem] = None
+        self._reset_timer: Optional[int] = None
 
-    @property
-    def show_overlay(self) -> bool:
-        """Whether the overlay popup should be shown."""
-        return bool(get_pref("show_overlay"))
 
     def initialize(self) -> bool:
         """Create the tray icon. Returns False if not available."""
@@ -110,12 +103,6 @@ class TrayIcon:
         self._status_item.set_sensitive(False)
         menu.append(self._status_item)
         menu.append(Gtk.SeparatorMenuItem())
-
-        # Overlay toggle
-        self._overlay_toggle = Gtk.CheckMenuItem(label="Show Overlay")
-        self._overlay_toggle.set_active(self.show_overlay)
-        self._overlay_toggle.connect("toggled", self._on_overlay_toggled)
-        menu.append(self._overlay_toggle)
 
         settings_item = Gtk.MenuItem(label="Settings")
         settings_item.connect("activate", self._on_settings)
@@ -155,8 +142,9 @@ class TrayIcon:
         GLib.idle_add(_update)
 
     def set_processing(self) -> None:
-        """Set tray to processing state (yellow)."""
+        """Set tray to processing state (yellow, no label)."""
         def _update():
+            self._cancel_reset_timer()
             if self._indicator:
                 self._indicator.set_icon_full("ptt-processing", "Transcribing")
                 self._indicator.set_label("", "")
@@ -165,13 +153,47 @@ class TrayIcon:
             return False
         GLib.idle_add(_update)
 
-    def _on_overlay_toggled(self, widget) -> None:
-        """Handle overlay toggle."""
-        active = widget.get_active()
-        set_pref("show_overlay", active)
-        logger.info(f"Overlay {'enabled' if active else 'disabled'}")
-        if self._on_overlay_toggle:
-            self._on_overlay_toggle(active)
+    def set_success(self, word_count: int) -> None:
+        """Show green icon with word count for 3 seconds, then reset to idle."""
+        def _update():
+            self._cancel_reset_timer()
+            if self._indicator:
+                self._indicator.set_icon_full("ptt-idle", "Done")
+                self._indicator.set_label(str(word_count), "000")
+            if self._status_item:
+                self._status_item.set_label(f"Done ({word_count} words)")
+            self._reset_timer = GLib.timeout_add(3000, self._auto_reset)
+            return False
+        GLib.idle_add(_update)
+
+    def set_error(self) -> None:
+        """Show red icon with '0' for 3 seconds, then reset to idle."""
+        def _update():
+            self._cancel_reset_timer()
+            if self._indicator:
+                self._indicator.set_icon_full("ptt-recording", "Error")
+                self._indicator.set_label("0", "000")
+            if self._status_item:
+                self._status_item.set_label("Failed")
+            self._reset_timer = GLib.timeout_add(3000, self._auto_reset)
+            return False
+        GLib.idle_add(_update)
+
+    def _auto_reset(self) -> bool:
+        """Timer callback: reset tray to idle."""
+        self._reset_timer = None
+        if self._indicator:
+            self._indicator.set_icon_full("ptt-idle", "Ready")
+            self._indicator.set_label("", "")
+        if self._status_item:
+            self._status_item.set_label("Ready")
+        return False  # Don't repeat
+
+    def _cancel_reset_timer(self) -> None:
+        """Cancel any pending auto-reset timer."""
+        if self._reset_timer is not None:
+            GLib.source_remove(self._reset_timer)
+            self._reset_timer = None
 
     def _on_settings(self, _widget) -> None:
         if self._on_settings_click:
@@ -183,4 +205,5 @@ class TrayIcon:
 
     def destroy(self) -> None:
         """Clean up."""
+        self._cancel_reset_timer()
         self._indicator = None

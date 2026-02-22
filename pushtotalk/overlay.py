@@ -115,7 +115,7 @@ class Overlay:
         self._window.set_app_paintable(True)
         self._window.connect("draw", self._on_draw)
 
-        # Label — styled via widget-level CSS (not screen-level)
+        # Label styled via widget-level CSS (not screen-level)
         self._label = Gtk.Label()
         self._label.set_use_markup(True)
         self._label.set_justify(Gtk.Justification.CENTER)
@@ -173,7 +173,7 @@ class Overlay:
             gdk_window.input_shape_combine_region(empty_region, 0, 0)
 
     def _do_show(self, markup: str) -> None:
-        """Show overlay with markup — MUST be called on main thread."""
+        """Show overlay with markup -- MUST be called on main thread."""
         if not self._initialized:
             self.initialize()
 
@@ -194,25 +194,40 @@ class Overlay:
             self._make_click_through()
             self._visible = True
         else:
-            # Force GTK to redraw the label immediately
-            self._label.queue_draw()
+            # Resize to fit new content (e.g. "REC 00:05" -> success msg)
+            req = self._window.get_preferred_size()[1]
+            win_width = max(req.width, 200)
+            win_height = max(req.height, 40)
+            self._window.resize(win_width, win_height)
 
-    # ──── Public API (thread-safe via GLib.idle_add) ────
+            # Force the compositor to re-composite this window.
+            # GNOME's compositor caches window surfaces and can stop
+            # re-compositing them after Activities or focus changes.
+            # invalidate_rect + process_updates forces a synchronous
+            # redraw that the compositor must acknowledge.
+            gdk_win = self._window.get_window()
+            if gdk_win:
+                gdk_win.invalidate_rect(None, True)
+                gdk_win.process_updates(True)
+            else:
+                self._window.queue_draw()
+
+    # ---- Public API (thread-safe via GLib.idle_add) ----
 
     def show_recording(self, duration: float = 0.0) -> None:
-        """Show recording indicator — thread-safe, uses GLib.idle_add."""
+        """Show recording indicator -- thread-safe, uses GLib.idle_add."""
         markup = self._recording_markup(duration)
         GLib.idle_add(self._do_show, markup)
 
     def show_processing(self) -> None:
-        """Show processing indicator — thread-safe."""
+        """Show processing indicator -- thread-safe."""
         GLib.idle_add(
             self._do_show,
             '<span foreground="#d4a640">Transcribing...</span>',
         )
 
     def show_success(self, message: str = "Copied to clipboard") -> None:
-        """Show success message, auto-hide after 3s — thread-safe."""
+        """Show success message, auto-hide after 3s -- thread-safe."""
         def _update():
             self._do_show(f'<span foreground="#5ac47d">{message}</span>')
             self._hide_timer = GLib.timeout_add(3000, self._auto_hide)
@@ -220,26 +235,26 @@ class Overlay:
         GLib.idle_add(_update)
 
     def show_error(self, message: str = "Transcription failed") -> None:
-        """Show error message, auto-hide after 5s — thread-safe."""
+        """Show error message, auto-hide after 5s -- thread-safe."""
         def _update():
             self._do_show(f'<span foreground="#e05555">{message}</span>')
             self._hide_timer = GLib.timeout_add(5000, self._auto_hide)
             return False
         GLib.idle_add(_update)
 
-    # ──── Direct API (main-thread-only, zero latency) ────
+    # ---- Direct API (main-thread-only, zero latency) ----
 
     def direct_show_recording(self, duration: float) -> None:
-        """Update recording display — ONLY call from GLib timeout/main thread.
+        """Update recording display -- ONLY call from GLib timeout/main thread.
         Skips GLib.idle_add for immediate rendering."""
         markup = self._recording_markup(duration)
         self._do_show(markup)
 
     def direct_show_processing(self) -> None:
-        """Show processing — ONLY call from main thread."""
+        """Show processing -- ONLY call from main thread."""
         self._do_show('<span foreground="#d4a640">Transcribing...</span>')
 
-    # ──── Helpers ────
+    # ---- Helpers ----
 
     @staticmethod
     def _recording_markup(duration: float) -> str:

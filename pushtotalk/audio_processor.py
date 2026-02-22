@@ -1,7 +1,7 @@
 """
 Audio processor: speeds up audio and chunks it for the transcription API.
 
-Pipeline: WAV file -> speed up -> encode FLAC -> chunk into <=55s segments.
+Pipeline: WAV file -> speed up (pitch-preserved) -> encode FLAC -> chunk into <=55s segments.
 """
 
 import logging
@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import List, Tuple
 
 import numpy as np
+import pyrubberband as pyrb
 import soundfile as sf
-from scipy.signal import resample
 
 from .config import get_config
 
@@ -25,7 +25,7 @@ def process_audio(wav_path: Path) -> List[Path]:
     """
     Full processing pipeline:
     1. Load WAV
-    2. Speed up by configured multiplier
+    2. Speed up by configured multiplier (pitch-preserved)
     3. Chunk into segments ≤ max_chunk_seconds
     4. Encode each chunk as FLAC (lossless, good compression, API-supported)
     5. Return list of chunk file paths
@@ -46,7 +46,7 @@ def process_audio(wav_path: Path) -> List[Path]:
         logger.warning("Empty audio file, nothing to process")
         return []
 
-    # 2. Speed up
+    # 2. Speed up (pitch-preserved)
     if config.speed != 1.0:
         audio, sr = speed_up(audio, sr, config.speed)
         new_duration = len(audio) / sr
@@ -80,14 +80,10 @@ def speed_up(
     audio: np.ndarray, sample_rate: int, speed: float
 ) -> Tuple[np.ndarray, int]:
     """
-    Speed up audio by resampling to fewer samples.
+    Speed up audio using Rubber Band time-stretching.
 
-    This effectively increases the playback speed without changing pitch
-    (the pitch will naturally be higher when played at the original sample
-    rate, but the API doesn't care — it auto-detects encoding).
-
-    We keep the same sample rate but reduce the number of samples.
-    This makes the audio file shorter in duration.
+    This preserves pitch while changing tempo — the voice sounds natural
+    at any speed. Uses the Rubber Band phase-vocoder algorithm.
     """
     if speed <= 0 or speed > 10:
         raise ValueError(f"Invalid speed: {speed}")
@@ -95,19 +91,16 @@ def speed_up(
     if speed == 1.0:
         return audio, sample_rate
 
-    # Calculate new number of samples
-    new_length = int(len(audio) / speed)
-    if new_length == 0:
-        return audio, sample_rate
+    # pyrubberband expects float64 audio
+    audio_float = audio.astype(np.float64) / 32768.0
 
-    # Resample using scipy (high quality)
-    audio_float = audio.astype(np.float64)
-    resampled = resample(audio_float, new_length)
+    # Time-stretch: rate > 1.0 = faster, pitch stays the same
+    stretched = pyrb.time_stretch(audio_float, sample_rate, speed)
 
-    # Clip to int16 range and convert back
-    resampled = np.clip(resampled, -32768, 32767).astype(np.int16)
+    # Convert back to int16
+    stretched = np.clip(stretched * 32768.0, -32768, 32767).astype(np.int16)
 
-    return resampled, sample_rate
+    return stretched, sample_rate
 
 
 def chunk_audio(
@@ -201,3 +194,29 @@ def cleanup_chunks(wav_path: Path) -> None:
     if chunk_dir.is_dir():
         shutil.rmtree(chunk_dir, ignore_errors=True)
         logger.debug(f"Cleaned up chunks: {chunk_dir}")
+
+
+def cleanup_orphaned_chunks(directory: Path) -> int:
+    """
+    Scan a directory for leftover *_chunks folders and delete them all.
+
+    Called at startup to clean up anything left behind by a previous crash
+    or unexpected shutdown.
+
+    Returns:
+        Number of chunk directories removed.
+    """
+    removed = 0
+    if not directory.is_dir():
+        return removed
+
+    for chunk_dir in directory.glob("*_chunks"):
+        if chunk_dir.is_dir():
+            shutil.rmtree(chunk_dir, ignore_errors=True)
+            logger.info(f"Removed orphaned chunk dir: {chunk_dir}")
+            removed += 1
+
+    if removed:
+        logger.info(f"Startup cleanup: removed {removed} orphaned chunk dir(s)")
+    return removed
+
