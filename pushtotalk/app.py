@@ -331,13 +331,17 @@ class App:
         return False
 
     def _begin_stop(self) -> None:
-        """Stop, but let the microphone run on for the tail first.
+        """React to the stop key at once, but keep the microphone open a moment.
 
         The key is released after the last word, not on it, and the press then
         travels through evdev and the GTK loop before it arrives here — so
-        stopping immediately clips the end of the sentence. The tail keeps
-        capturing for a moment longer; anything silent in it is trimmed later
-        anyway.
+        cutting the audio the instant it lands clips the end of the sentence.
+
+        The tail must not be visible, though. Delaying the whole stop made the
+        overlay sit on the running clock for half a second after the press,
+        which reads as a lag the app just introduced. So the display switches
+        immediately and the microphone keeps running behind it: the user sees
+        an instant reaction and still gets the last word.
 
         Further presses during the tail are ignored: the recording is already
         on its way out, and re-entering here would schedule a second stop.
@@ -349,7 +353,31 @@ class App:
             self._stop_recording()
             return
         self._stop_pending = True
+        self._show_stopping()
         GLib.timeout_add(tail_ms, self._finish_stop)
+
+    def _show_stopping(self) -> None:
+        """Show that the recording is over, while it quietly continues.
+
+        Only the indicators change here. Nothing touches the recorder, the
+        job or ``_recording_action`` — the tail is still being captured and the
+        real stop has not run yet.
+        """
+        self._stop_tick()
+        if self._overlay is not None:
+            self._overlay.set_alarm(False)
+            if self._show_overlay():
+                self._overlay.show_processing(
+                    "Thinking" if self._pending_action() == ACTION_ASK
+                    else "Transcribing"
+                )
+        if self._tray is not None:
+            self._tray.set_working()
+
+    def _pending_action(self) -> str | None:
+        """The action of the recording currently stopping, if any."""
+        with self._lock:
+            return self._recording_action
 
     def _finish_stop(self) -> bool:
         """Run the real stop once the tail has elapsed. Returns False (one-shot)."""
