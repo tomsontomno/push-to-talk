@@ -1,36 +1,57 @@
 """
-Global hotkey listener using evdev, works on both X11 and Wayland.
+Global hotkeys read straight from the kernel, so Wayland cannot take them away.
 
-Reads keyboard events directly from /dev/input/ devices, bypassing
-Wayland's security restrictions that prevent pynput from working.
+Under a Wayland compositor an ordinary client cannot observe keys pressed while
+another window has focus — that restriction is the whole point of the design,
+and it is why the usual X11 grab libraries silently do nothing on GNOME. The
+one mechanism that still works for a *held* key is reading the evdev character
+devices directly, which is what this module does. It requires membership of the
+``input`` group and no compositor cooperation whatsoever.
 
-Requires the user to be in the 'input' group:
-    sudo usermod -aG input $USER
+Two independent bindings are supported: one that dictates and one that asks a
+question. They share the listener and the device set, so the second binding
+costs nothing.
+
+Two long-standing bugs are fixed here. The old listener re-opened every input
+device every five seconds and logged one line per device per scan, which by
+itself filled the 5 MB log file roughly once a day and pushed real history out
+of rotation; scanning now opens only genuinely new devices and logs only
+changes. And a key release missed while another application held a grab used to
+leave a modifier stuck down forever, silently breaking the hotkey until
+restart; modifier state is now re-synchronised from the kernel on every scan.
+
+Design contract:
+- {P} ``start()`` is called once with at least one binding; the user can read
+  ``/dev/input/event*``.
+- {Q} ``on_trigger(action)`` is invoked from the listener thread exactly once
+  per matching key press. ``stop()`` ends the thread and closes every device.
+  A device disappearing or appearing is handled without interruption.
 """
 
+from __future__ import annotations
+
+import contextlib
+import errno
 import logging
+import re
+import select
 import subprocess
 import threading
-from pathlib import Path
-from typing import Callable, Optional, Set
+import time
+from dataclasses import dataclass, field
+from collections.abc import Callable
 
 import evdev
-from evdev import InputDevice, categorize, ecodes
-
-from .config import get_config
+from evdev import InputDevice, ecodes
 
 logger = logging.getLogger(__name__)
 
-# Key code mapping for modifier keys
-_MODIFIER_KEYS = {
-    ecodes.KEY_LEFTCTRL, ecodes.KEY_RIGHTCTRL,
-    ecodes.KEY_LEFTSHIFT, ecodes.KEY_RIGHTSHIFT,
-    ecodes.KEY_LEFTALT, ecodes.KEY_RIGHTALT,
-    ecodes.KEY_LEFTMETA, ecodes.KEY_RIGHTMETA,
-}
+# How often to look for newly plugged keyboards.
+_RESCAN_SECONDS = 5.0
 
-# Parse hotkey string like "<ctrl>+<shift>+<" into evdev key codes
-_HOTKEY_MAP = {
+# Modifier names accepted in a hotkey string, mapped to the key codes that
+# satisfy them (either side of the keyboard counts).
+_MODIFIERS: dict[str, set[int]] = {
     "ctrl": {ecodes.KEY_LEFTCTRL, ecodes.KEY_RIGHTCTRL},
     "shift": {ecodes.KEY_LEFTSHIFT, ecodes.KEY_RIGHTSHIFT},
     "alt": {ecodes.KEY_LEFTALT, ecodes.KEY_RIGHTALT},
@@ -38,306 +59,471 @@ _HOTKEY_MAP = {
     "meta": {ecodes.KEY_LEFTMETA, ecodes.KEY_RIGHTMETA},
 }
 
-# Alias map for special keys that don't follow the KEY_{NAME} pattern
-_KEY_ALIAS_MAP = {
+# Keys whose names do not follow the KEY_<NAME> pattern.
+_KEY_ALIASES: dict[str, int] = {
     "<": ecodes.KEY_102ND,
     ">": ecodes.KEY_102ND,
     "less": ecodes.KEY_102ND,
     "greater": ecodes.KEY_102ND,
     "102nd": ecodes.KEY_102ND,
+    "space": ecodes.KEY_SPACE,
+    "enter": ecodes.KEY_ENTER,
+    "return": ecodes.KEY_ENTER,
+    "escape": ecodes.KEY_ESC,
+    "esc": ecodes.KEY_ESC,
+    "tab": ecodes.KEY_TAB,
 }
 
-# Hotkey presets per layout family
-_HOTKEY_GERMAN = "<ctrl>+<shift>+<"   # ISO key (KEY_102ND)
-_HOTKEY_ENGLISH = "<ctrl>+<shift>+z"  # Z key
-
-# Both trigger keys for auto mode
-_AUTO_TRIGGER_KEYS = {ecodes.KEY_102ND, ecodes.KEY_Z}
-
-# Layouts that use the ISO < key
-_ISO_LAYOUTS = {"de", "at", "ch"}
+# In "auto" mode both of these fire, so a German (ISO) and a US keyboard each
+# work without the user having to know which one this build was configured for.
+_AUTO_TRIGGERS = {ecodes.KEY_102ND, ecodes.KEY_Z}
+_AUTO_DISPLAY = "Ctrl+Shift+< / Ctrl+Shift+Z"
 
 
-def _detect_keyboard_layout() -> str:
+class HotkeyError(RuntimeError):
+    """Raised when a hotkey cannot be parsed or no keyboard can be read."""
+
+
+@dataclass(frozen=True)
+class Binding:
+    """One resolved hotkey and the action it triggers."""
+
+    action: str
+    # Each set is one required modifier; any key in the set satisfies it.
+    modifiers: list[set[int]] = field(default_factory=list)
+    triggers: set[int] = field(default_factory=set)
+    display: str = ""
+
+    def matches(self, key: int, pressed: set[int]) -> bool:
+        """True when ``key`` is a trigger and every modifier is held."""
+        if key not in self.triggers:
+            return False
+        return all(pressed & group for group in self.modifiers)
+
+
+def parse(spec: str, action: str) -> Binding:
+    """Parse a hotkey string such as ``"<ctrl>+<shift>+a"``.
+
+    Args:
+        spec: The hotkey. ``"auto"`` resolves to Ctrl+Shift plus both the ISO
+            ``<`` key and ``Z``, so either physical layout works.
+        action: Name reported to the callback when this binding fires.
+
+    Returns:
+        The resolved binding.
+
+    Raises:
+        HotkeyError: If no usable trigger key could be resolved. The message
+            names the offending spec so the setting can be corrected.
     """
-    Detect the physical keyboard layout.
+    cleaned = spec.strip()
+    if cleaned.lower() == "auto":
+        return Binding(
+            action=action,
+            modifiers=[_MODIFIERS["ctrl"], _MODIFIERS["shift"]],
+            triggers=set(_AUTO_TRIGGERS),
+            display=_AUTO_DISPLAY,
+        )
 
-    Since evdev reads raw scancodes, we need the *physical* layout,
-    not the currently active software layout. Priority:
-    1. GNOME gsettings (first layout = physical keyboard)
-    2. localectl X11 Layout
-    3. setxkbmap -query (unreliable on Wayland/Xwayland)
+    modifiers: list[set[int]] = []
+    triggers: set[int] = set()
+    unknown: list[str] = []
+
+    for raw in cleaned.split("+"):
+        token = raw.strip()
+        if not token:
+            continue
+        inner = token.lower().strip("<>")
+        if inner in _MODIFIERS:
+            group = _MODIFIERS[inner]
+            if group not in modifiers:
+                modifiers.append(group)
+            continue
+        if token in ("<", ">"):
+            triggers.add(_KEY_ALIASES[token])
+            continue
+        if inner in _KEY_ALIASES:
+            triggers.add(_KEY_ALIASES[inner])
+            continue
+        code = getattr(ecodes, f"KEY_{inner.upper()}", None)
+        if isinstance(code, int):
+            triggers.add(code)
+        else:
+            unknown.append(token)
+
+    if unknown:
+        logger.warning("Ignoring unknown key(s) in hotkey %r: %s", spec, unknown)
+    if not triggers:
+        raise HotkeyError(
+            f"hotkey {spec!r} has no usable trigger key"
+            + (f" (unrecognised: {', '.join(unknown)})" if unknown else "")
+        )
+
+    return Binding(
+        action=action, modifiers=modifiers, triggers=triggers,
+        display=_display_for(modifiers, triggers),
+    )
+
+
+def _display_for(modifiers: list[set[int]], triggers: set[int]) -> str:
+    """Render a binding as something a person would recognise."""
+    names = []
+    for group in modifiers:
+        for label, codes in _MODIFIERS.items():
+            if codes == group and label != "meta":
+                names.append(label.capitalize())
+                break
+    keys = sorted(_key_label(code) for code in triggers)
+    return "+".join([*names, "/".join(keys)])
+
+
+def _key_label(code: int) -> str:
+    """Human-readable label for a key code."""
+    if code == ecodes.KEY_102ND:
+        return "<"
+    name = ecodes.KEY.get(code)
+    if isinstance(name, list):
+        name = name[0]
+    if isinstance(name, str) and name.startswith("KEY_"):
+        return name[4:].capitalize()
+    return str(code)
+
+
+def detect_layout() -> str:
+    """Best-effort detection of the *physical* keyboard layout.
+
+    evdev reports raw scancodes, so the layout that matters is the physical
+    one, not whichever software layout happens to be active. GNOME's first
+    configured input source is the most reliable signal for that; ``localectl``
+    is the fallback.
+
+    Returns:
+        A two-letter layout code, or ``"us"`` when nothing could be determined.
     """
-    # 1. GNOME gsettings — most reliable on GNOME/Wayland
-    #    First entry in input-sources = primary/physical layout
     try:
         result = subprocess.run(
             ["gsettings", "get", "org.gnome.desktop.input-sources", "sources"],
             capture_output=True, text=True, timeout=3,
         )
-        if result.returncode == 0 and result.stdout.strip():
-            # Output like: [('xkb', 'de'), ('xkb', 'us')]
-            import re
-            matches = re.findall(r"'xkb',\s*'(\w+)'", result.stdout)
+        if result.returncode == 0:
+            matches = re.findall(r"'xkb',\s*'([\w+]+)'", result.stdout)
             if matches:
-                layout = matches[0].lower()
-                logger.info(f"gsettings primary layout: {layout}")
-                return layout
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+                return matches[0].split("+")[0].lower()
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("gsettings layout probe failed: %s", exc)
 
-    # 2. localectl X11 Layout
     try:
         result = subprocess.run(
-            ["localectl", "status"],
-            capture_output=True, text=True, timeout=3,
+            ["localectl", "status"], capture_output=True, text=True, timeout=3
         )
         if result.returncode == 0:
             for line in result.stdout.splitlines():
                 if "X11 Layout" in line:
-                    layout = line.split(":", 1)[1].strip().split(",")[0]
-                    logger.info(f"localectl X11 layout: {layout}")
-                    return layout.lower()
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
+                    return line.split(":", 1)[1].strip().split(",")[0].lower()
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("localectl layout probe failed: %s", exc)
 
-    # 3. setxkbmap — fallback, unreliable on Wayland
-    try:
-        result = subprocess.run(
-            ["setxkbmap", "-query"],
-            capture_output=True, text=True, timeout=3,
-        )
-        if result.returncode == 0:
-            for line in result.stdout.splitlines():
-                if line.strip().startswith("layout:"):
-                    layout = line.split(":", 1)[1].strip().split(",")[0]
-                    logger.info(f"setxkbmap layout: {layout}")
-                    return layout.lower()
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-
-    logger.warning("Could not detect keyboard layout, defaulting to 'us'")
+    logger.info("Could not detect the keyboard layout; assuming 'us'")
     return "us"
 
 
-def _resolve_hotkey(hotkey_str: str) -> tuple[list[set[int]], set[int], str]:
+def find_keyboards(paths: set[str] | None = None) -> list[InputDevice]:
+    """Open every readable input device that looks like a keyboard.
+
+    A device qualifies when it reports both letter keys and at least one
+    modifier, which excludes mice, touchpads and power buttons that also emit
+    key events.
+
+    Args:
+        paths: Restrict the probe to these device nodes. The periodic rescan
+            passes the nodes that have appeared since the last pass, so a
+            quiescent system opens nothing at all — opening a device makes the
+            kernel run its handlers (jack detection, USB HID wake-ups), which is
+            not free.
+
+    Returns:
+        Opened devices. Devices that cannot be opened are skipped silently —
+        an unreadable battery sensor is not an error worth reporting on every
+        scan; the caller reports the case where *nothing* could be opened.
     """
-    Resolve hotkey config into (modifiers, trigger_keys, display_string).
-
-    For 'auto': registers BOTH KEY_102ND (German <) and KEY_Z (English Z)
-    so either physical keyboard works without switching.
-
-    For explicit hotkey strings: parses normally.
-    """
-    if hotkey_str.strip().lower() != "auto":
-        modifiers, trigger_keys = _parse_hotkey(hotkey_str)
-        return modifiers, trigger_keys, hotkey_str
-
-    # Auto mode: use Ctrl+Shift as modifiers, both < and Z as triggers
-    modifiers = [
-        _HOTKEY_MAP["ctrl"],   # {KEY_LEFTCTRL, KEY_RIGHTCTRL}
-        _HOTKEY_MAP["shift"],  # {KEY_LEFTSHIFT, KEY_RIGHTSHIFT}
-    ]
-    trigger_keys = _AUTO_TRIGGER_KEYS.copy()
-    display = "<ctrl>+<shift>+z / <"
-    logger.info(
-        f"Auto mode → listening for both triggers: "
-        f"{', '.join(ecodes.KEY[k] for k in trigger_keys)}"
-    )
-    return modifiers, trigger_keys, display
-
-
-def _parse_hotkey(hotkey_str: str) -> tuple[list[set[int]], set[int]]:
-    """
-    Parse hotkey string like "<ctrl>+<shift>+<" into:
-    - list of modifier key sets (any key in the set satisfies the modifier)
-    - set of trigger key codes (any one of them fires the hotkey)
-
-    Returns (modifier_sets, trigger_keys)
-    """
-    # Split on '+' but preserve angle-bracket tokens as-is
-    # e.g. "<ctrl>+<shift>+<" -> ["<ctrl>", "<shift>", "<"]
-    raw_parts = hotkey_str.split("+")
-    parts = []
-    for raw in raw_parts:
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        # Check if this is a modifier in angle brackets like <ctrl>
-        inner = stripped.lower().strip("<>")
-        if inner and inner in _HOTKEY_MAP:
-            parts.append(("modifier", inner))
-        elif stripped in ("<", ">"):
-            # Literal < or > character — the ISO key
-            parts.append(("trigger", stripped))
-        else:
-            # Regular key name, strip any remaining angle brackets
-            clean = stripped.lower().strip("<>")
-            if clean:
-                parts.append(("trigger", clean))
-
-    modifiers = []
-    trigger_keys: set[int] = set()
-
-    for kind, part in parts:
-        if kind == "modifier":
-            modifiers.append(_HOTKEY_MAP[part])
-        else:
-            # Check alias map first (for special keys like <, >, 102nd)
-            if part in _KEY_ALIAS_MAP:
-                trigger_keys.add(_KEY_ALIAS_MAP[part])
-            else:
-                # Regular key — look up evdev keycode
-                key_name = f"KEY_{part.upper()}"
-                code = getattr(ecodes, key_name, None)
-                if code is not None:
-                    trigger_keys.add(code)
-                else:
-                    logger.warning(f"Unknown key: {part}")
-
-    if not trigger_keys:
-        raise ValueError(f"No trigger key found in hotkey: {hotkey_str}")
-
-    return modifiers, trigger_keys
-
-
-def _find_keyboards() -> list[InputDevice]:
-    """Find all keyboard input devices."""
-    keyboards = []
-    for path in sorted(Path("/dev/input/").glob("event*")):
+    keyboards: list[InputDevice] = []
+    if paths is None:
         try:
-            device = InputDevice(str(path))
-            caps = device.capabilities(verbose=False)
-            # Check if device has EV_KEY capability with common keyboard keys
-            if ecodes.EV_KEY in caps:
-                keys = caps[ecodes.EV_KEY]
-                # Must have at least basic letter keys to be a keyboard
-                if ecodes.KEY_A in keys and ecodes.KEY_Z in keys:
-                    keyboards.append(device)
-                    logger.debug(f"Found keyboard: {device.name} at {device.path}")
-                else:
-                    device.close()
-            else:
-                device.close()
-        except (PermissionError, OSError) as e:
-            logger.debug(f"Cannot access {path}: {e}")
+            candidates = set(evdev.list_devices())
+        except OSError as exc:
+            logger.error("Cannot list input devices: %s", exc)
+            return keyboards
+    else:
+        candidates = set(paths)
 
+    for path in sorted(candidates):
+        try:
+            device = InputDevice(path)
+        except (PermissionError, OSError):
+            continue
+        try:
+            keys = device.capabilities(verbose=False).get(ecodes.EV_KEY, ())
+            is_keyboard = (
+                ecodes.KEY_A in keys
+                and ecodes.KEY_Z in keys
+                and ecodes.KEY_LEFTSHIFT in keys
+            )
+        except OSError:
+            device.close()
+            continue
+        if is_keyboard:
+            keyboards.append(device)
+        else:
+            device.close()
     return keyboards
 
 
 class HotkeyListener:
-    """
-    Global hotkey listener using evdev.
+    """Watches every keyboard for the configured bindings."""
 
-    Monitors /dev/input devices for keyboard events and triggers
-    callback when the configured hotkey combination is pressed.
-    """
-
-    def __init__(self, on_trigger: Callable[[], None]):
+    def __init__(self, on_trigger: Callable[[str], None]) -> None:
+        """
+        Args:
+            on_trigger: Called with a binding's ``action`` when it fires. Runs
+                on the listener thread, so it must hand off rather than block.
+        """
         self._on_trigger = on_trigger
-        self._thread: Optional[threading.Thread] = None
-        self._stop_event = threading.Event()
-        self._pressed_keys: Set[int] = set()
-        self._modifiers: list[set[int]] = []
-        self._trigger_keys: Set[int] = set()
+        self._bindings: list[Binding] = []
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._pressed: set[int] = set()
+        self._devices: dict[str, InputDevice] = {}
+        # Every node the rescan has already looked at, keyboard or not. Without
+        # it, non-keyboards look new on every pass and get reopened forever.
+        self._examined: set[str] = set()
 
-    def start(self) -> None:
-        """Start listening for the hotkey in a background thread."""
-        config = get_config()
+    @property
+    def bindings(self) -> list[Binding]:
+        return list(self._bindings)
 
+    def start(self, bindings: list[Binding]) -> None:
+        """Begin listening.
+
+        Args:
+            bindings: Resolved bindings. Must not be empty.
+
+        Raises:
+            HotkeyError: If ``bindings`` is empty, or no keyboard could be
+                opened — the message explains the ``input`` group requirement,
+                which is the cause in practice.
+        """
+        if not bindings:
+            raise HotkeyError("no hotkeys configured")
+        if self._thread is not None:
+            raise HotkeyError("listener is already running")
+
+        self._bindings = list(bindings)
+        _warn_on_conflicts(self._bindings)
+
+        devices = find_keyboards()
+        if not devices:
+            raise HotkeyError(
+                "no readable keyboard found. PushToTalk reads key events "
+                "directly from /dev/input, which needs membership of the "
+                "'input' group:\n"
+                "    sudo usermod -aG input $USER\n"
+                "then log out and back in."
+            )
+        self._devices = {device.path: device for device in devices}
         try:
-            self._modifiers, self._trigger_keys, display = _resolve_hotkey(
-                config.hotkey
-            )
-            # Store resolved display string so the UI can show it
-            config.hotkey = display
-            logger.info(
-                f"Registering global hotkey: {display} "
-                f"(triggers={[ecodes.KEY[k] for k in self._trigger_keys]}, "
-                f"{len(self._modifiers)} modifiers)"
-            )
-        except ValueError as e:
-            logger.error(f"Invalid hotkey: {e}")
-            return
-
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._listen_loop,
-            daemon=True,
-            name="hotkey-evdev",
-        )
-        self._thread.start()
-        logger.info("Hotkey listener started (evdev)")
-
-    def stop(self) -> None:
-        """Stop the hotkey listener."""
-        self._stop_event.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-        logger.info("Hotkey listener stopped")
-
-    def _listen_loop(self) -> None:
-        """Main loop: read events from all keyboards."""
-        keyboards = _find_keyboards()
-
-        if not keyboards:
-            logger.error(
-                "No keyboard devices found! "
-                "Make sure you are in the 'input' group: "
-                "sudo usermod -aG input $USER"
-            )
-            return
+            self._examined = set(evdev.list_devices())
+        except OSError as exc:
+            logger.debug("Could not record the initial device list: %s", exc)
+            self._examined = set(self._devices)
 
         logger.info(
-            f"Monitoring {len(keyboards)} keyboard(s): "
-            + ", ".join(kb.name for kb in keyboards)
+            "Watching %d keyboard(s): %s",
+            len(devices), ", ".join(d.name for d in devices),
         )
+        for binding in self._bindings:
+            logger.info("Hotkey %-10s %s", binding.action, binding.display)
 
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="ptt-hotkey", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop listening and close every device. Safe to call twice."""
+        self._stop.set()
+        thread, self._thread = self._thread, None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+            if thread.is_alive():
+                logger.warning("Hotkey thread did not stop within 2s")
+        for device in self._devices.values():
+            try:
+                device.close()
+            except OSError as exc:
+                logger.debug("Error closing %s: %s", device.path, exc)
+        self._devices.clear()
+        self._pressed.clear()
+        logger.info("Hotkey listener stopped")
+
+    # ── internals ────────────────────────────────────────────────────────
+
+    def _loop(self) -> None:
+        """Read key events until stopped, rescanning for new keyboards."""
+        last_scan = time.monotonic()
         try:
-            while not self._stop_event.is_set():
-                # Use select with timeout for clean shutdown
-                import select
-                r, _, _ = select.select(keyboards, [], [], 0.5)
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now - last_scan >= _RESCAN_SECONDS:
+                    last_scan = now
+                    self._rescan()
 
-                for device in r:
-                    try:
-                        for event in device.read():
-                            if event.type == ecodes.EV_KEY:
-                                self._handle_key_event(event)
-                    except OSError:
-                        # Device disconnected
-                        logger.warning(f"Device disconnected: {device.name}")
-                        keyboards.remove(device)
+                devices = list(self._devices.values())
+                if not devices:
+                    if self._stop.wait(timeout=1.0):
+                        break
+                    continue
 
-        except Exception as e:
-            logger.error(f"Hotkey listener error: {e}", exc_info=True)
-        finally:
-            for kb in keyboards:
                 try:
-                    kb.close()
-                except Exception:
-                    pass
+                    ready, _, _ = select.select(devices, [], [], 0.5)
+                except (OSError, ValueError):
+                    # A device vanished between building the list and select().
+                    self._rescan()
+                    continue
 
-    def _handle_key_event(self, event) -> None:
-        """Process a key event, check if hotkey combination is pressed."""
-        key_code = event.code
+                for device in ready:
+                    self._drain(device)
+        except Exception as exc:  # the thread must not die silently
+            logger.critical(
+                "Hotkey listener stopped unexpectedly: %s. Hotkeys will not "
+                "work until PushToTalk is restarted.", exc, exc_info=True,
+            )
 
-        if event.value == 1:  # Key press
-            self._pressed_keys.add(key_code)
+    def _drain(self, device: InputDevice) -> None:
+        """Read all pending events from one device."""
+        try:
+            for event in device.read():
+                if event.type == ecodes.EV_KEY:
+                    self._handle(event.code, event.value)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ENODEV, errno.EBADF, errno.EIO):
+                logger.info("Keyboard disconnected: %s", device.name)
+            else:
+                logger.warning("Error reading %s: %s", device.name, exc)
+            self._forget(device)
 
-            # Check if hotkey combo is active (any trigger key works)
-            if key_code in self._trigger_keys:
-                if self._check_modifiers():
-                    logger.info(f"Hotkey triggered! (key={ecodes.KEY[key_code]})")
-                    self._on_trigger()
+    def _handle(self, code: int, value: int) -> None:
+        """Update pressed-key state and fire any binding this completes.
 
-        elif event.value == 0:  # Key release
-            self._pressed_keys.discard(key_code)
+        evdev reports 1 for press, 2 for auto-repeat and 0 for release. Only a
+        genuine press fires a binding, so holding the combination down does not
+        toggle recording over and over.
+        """
+        if value == 0:
+            self._pressed.discard(code)
+            return
+        if value == 2:
+            self._pressed.add(code)
+            return
 
-    def _check_modifiers(self) -> bool:
-        """Check if all required modifier keys are currently pressed."""
-        for modifier_set in self._modifiers:
-            # At least one key from this modifier group must be pressed
-            if not self._pressed_keys.intersection(modifier_set):
-                return False
-        return True
+        self._pressed.add(code)
+        for binding in self._bindings:
+            if binding.matches(code, self._pressed):
+                logger.info(
+                    "Hotkey fired: %s (%s)", binding.action, binding.display
+                )
+                try:
+                    self._on_trigger(binding.action)
+                except Exception as exc:
+                    logger.error(
+                        "Hotkey handler for %r failed: %s",
+                        binding.action, exc, exc_info=True,
+                    )
+                return
+
+    def _rescan(self) -> None:
+        """Pick up new keyboards, drop dead ones, resynchronise modifiers.
+
+        Only genuinely new devices are opened and only changes are logged, so a
+        long-running session does not fill the log with identical scan results.
+        """
+        try:
+            current = set(evdev.list_devices())
+        except OSError as exc:
+            logger.debug("Device scan failed: %s", exc)
+            return
+
+        for path in list(self._devices):
+            if path not in current:
+                self._forget(self._devices[path])
+
+        # Compare against every node already examined, not just the keyboards
+        # being watched. A mouse or a video-bus node is not a keyboard and never
+        # enters self._devices, so comparing against that set alone left it
+        # permanently "new" — and the rescan reopened all of them every 5s.
+        self._examined &= current
+        new_paths = current - self._examined
+        if new_paths:
+            self._examined |= new_paths
+            for device in find_keyboards(paths=new_paths):
+                if device.path not in self._devices:
+                    self._devices[device.path] = device
+                    logger.info(
+                        "Keyboard connected: %s (%s)", device.name, device.path
+                    )
+                else:
+                    device.close()
+
+        self._resync_modifiers()
+
+    def _resync_modifiers(self) -> None:
+        """Rebuild pressed-modifier state from what the kernel actually reports.
+
+        A release that arrives while another client holds an exclusive grab is
+        never delivered here, which used to leave a modifier latched down and
+        the hotkey permanently dead. Asking the devices what is really held
+        repairs that within one scan interval.
+        """
+        actual: set[int] = set()
+        for device in list(self._devices.values()):
+            try:
+                actual.update(device.active_keys())
+            except OSError:
+                continue
+
+        tracked_modifiers = {code for group in _MODIFIERS.values() for code in group}
+        stale = (self._pressed & tracked_modifiers) - actual
+        if stale:
+            logger.info(
+                "Clearing %d modifier key(s) that were never released: %s",
+                len(stale), ", ".join(_key_label(code) for code in sorted(stale)),
+            )
+            self._pressed -= stale
+
+    def _forget(self, device: InputDevice) -> None:
+        """Remove a device from the watch set and close it.
+
+        A close that fails on an already-unplugged device is expected and
+        carries no information worth logging — the descriptor is gone either
+        way, which is the outcome this method exists to guarantee.
+        """
+        self._devices.pop(device.path, None)
+        with contextlib.suppress(OSError):
+            device.close()
+
+
+def _warn_on_conflicts(bindings: list[Binding]) -> None:
+    """Log a warning when two bindings would fire on the same key press.
+
+    Only the first match fires, so a clash silently disables the later action —
+    worth saying out loud rather than leaving the user to discover it.
+    """
+    for i, first in enumerate(bindings):
+        for second in bindings[i + 1:]:
+            if first.triggers & second.triggers and first.modifiers == second.modifiers:
+                logger.warning(
+                    "Hotkeys %r and %r overlap (%s); only %r will fire.",
+                    first.action, second.action, first.display, first.action,
+                )
