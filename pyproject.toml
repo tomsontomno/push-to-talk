@@ -1,0 +1,82 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pushtotalk"
+version = "2.0.0"
+description = "Speak, and the text lands on your clipboard. A second shortcut answers a spoken question."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "tomsontomno" }]
+keywords = ["speech-to-text", "dictation", "clipboard", "wayland", "voice"]
+classifiers = [
+    "Environment :: X11 Applications :: GTK",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+
+dependencies = [
+    # Audio capture and array maths.
+    "sounddevice>=0.4.6",
+    "numpy>=1.24",
+    "soundfile>=0.12",
+    # Band-pass filtering for noise-robust silence detection.
+    "scipy>=1.10",
+    # Global shortcuts read from the kernel, the only mechanism that works
+    # while another window has focus under Wayland.
+    "evdev>=1.7",
+    # Speech-to-text.
+    "google-cloud-speech>=2.21",
+    # The Deepgram fallback is a plain REST call.
+    "requests>=2.28",
+    # Reads the .env holding API keys.
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+# Ask mode needs no extra package: it is a REST call through `requests`, which
+# the Deepgram fallback already requires.
+dev = ["pytest>=7.4", "ruff>=0.4"]
+
+[project.scripts]
+pushtotalk = "pushtotalk.cli:main_entry"
+
+[project.urls]
+Homepage = "https://github.com/tomsontomno/PushToTalk"
+
+[tool.setuptools]
+packages = ["pushtotalk"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "RUF"]
+ignore = [
+    # GTK requires gi.require_version() before the import, so module-level
+    # imports legitimately follow statements in every UI module.
+    "E402",
+    # Prose in this codebase uses em dashes and typographic characters on
+    # purpose; they are not accidental homoglyphs.
+    "RUF002",
+    "RUF003",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    # Our own deprecation warnings are bugs and should fail the suite.
+    "error::DeprecationWarning",
+    # PyGObject's override loader trips its own deprecation on any
+    # `from gi.repository import GLib`, before our code runs. Nothing to fix on
+    # this side, so it must not fail collection.
+    "ignore::gi.PyGIDeprecationWarning",
+    # Raised by CPython 3.14 itself when the GTK main loop is pumped in a test;
+    # nothing in this project constructs an event-loop policy.
+    "ignore:.*asyncio.*is deprecated.*:DeprecationWarning",
+]

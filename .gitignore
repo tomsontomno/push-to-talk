@@ -12,9 +12,12 @@ __pycache__/
 # Environment and secrets
 .env
 
-# IDE
+# IDE / AI tools
 .idea/
 .vscode/
+.agent/
+.ralphy/
+.pytest_cache/
 *.swp
 *.swo
 *~

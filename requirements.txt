@@ -1,8 +1,33 @@
+# Runtime dependencies. Installing the package (pip install -e .) reads these
+# from pyproject.toml instead; this file is here for the plain-venv workflow.
+
+# Audio capture and array maths.
 sounddevice>=0.4.6
 numpy>=1.24
-pyrubberband>=0.4
 soundfile>=0.12
+
+# Band-pass filtering for noise-robust silence detection. Without it the
+# detector still works, but is more conservative in a noisy room.
+scipy>=1.10
+
+# Global shortcuts read straight from the kernel — the only mechanism that
+# still sees a keypress while another window has focus under Wayland.
+evdev>=1.7
+
+# Speech-to-text.
 google-cloud-speech>=2.21
+
+# The Deepgram fallback is a single REST call.
+requests>=2.28
+
+# Reads the .env file holding API keys.
 python-dotenv>=1.0
-pynput>=1.7
+
+# GTK bindings for the tray icon, overlay and settings window. Install from
+# the distribution rather than pip: sudo apt install python3-gi gir1.2-gtk-3.0
 PyGObject>=3.42
+
+# Ask mode needs no extra package — it is a REST call through `requests`.
+
+# The speed-up and FLAC encoding shell out to ffmpeg, which is not a Python
+# package: sudo apt install ffmpeg
